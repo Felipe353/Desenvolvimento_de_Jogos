@@ -8,24 +8,19 @@
 #include <sstream>
 #include <stdexcept>
 
-// ATENÇÃO: o Dungeon2D.hpp não foi enviado. Esta implementação assume:
-//   dungeon.width()  / dungeon.height()  -> dimensões em TILES (int)
-//   dungeon.rooms()                      -> folhas da BSP (iterável de retângulos)
-//   dungeon.corridors()                  -> corredores (iterável de retângulos)
-// onde cada retângulo tem os campos inteiros x, y, w, h (em tiles).
-// Ajuste apenas carveRect()/loadFromDungeon() se a API real for diferente.
 #include "Dungeon2D.hpp"
 
 namespace {
 
-template <class Rect>
+/// Escreve EMPTY_TILE em todas as células do retângulo (cantos INCLUSIVOS, em
+/// índices de célula), recortando o que ficar fora da matriz.
 void carveRect(std::vector<int>& cells, int W, int H, const Rect& r) {
-    const int x0 = std::max<int>(r.x, 0);
-    const int y0 = std::max<int>(r.y, 0);
-    const int x1 = std::min<int>(r.x + r.w, W);   // exclusivo
-    const int y1 = std::min<int>(r.y + r.h, H);
-    for (int row = y0; row < y1; ++row)
-        for (int col = x0; col < x1; ++col)
+    const int x0 = std::max(r.left, 0);
+    const int y0 = std::max(r.top, 0);
+    const int x1 = std::min(r.right, W - 1);
+    const int y1 = std::min(r.bottom, H - 1);
+    for (int row = y0; row <= y1; ++row)
+        for (int col = x0; col <= x1; ++col)
             cells[static_cast<std::size_t>(row) * W + col] = EMPTY_TILE;
 }
 
@@ -53,12 +48,26 @@ bool parseCsvLine(const std::string& line, std::vector<int>& out) {
 } // namespace
 
 void TileMap::loadFromDungeon(const Dungeon2D& dungeon) {
-    const int W = dungeon.width();
-    const int H = dungeon.height();
-    std::vector<int> cells(static_cast<std::size_t>(std::max(W, 0)) * std::max(H, 0), WALL_TILE);
+    const int W = std::max(dungeon.width, 0);
+    const int H = std::max(dungeon.height, 0);
+    std::vector<int> cells(static_cast<std::size_t>(W) * H, WALL_TILE);
 
-    for (const auto& room : dungeon.rooms())         carveRect(cells, W, H, room);
-    for (const auto& corridor : dungeon.corridors()) carveRect(cells, W, H, corridor);
+    // Salas: percorre a árvore BSP e escava o room de cada folha.
+    std::vector<const BSPNode*> stack;
+    if (dungeon.root) stack.push_back(dungeon.root.get());
+    while (!stack.empty()) {
+        const BSPNode* node = stack.back();
+        stack.pop_back();
+        if (node->isLeaf()) {
+            carveRect(cells, W, H, node->room);
+        } else {
+            if (node->left)  stack.push_back(node->left.get());
+            if (node->right) stack.push_back(node->right.get());
+        }
+    }
+
+    // Corredores.
+    for (const Corridor& corridor : dungeon.corridors) carveRect(cells, W, H, corridor);
 
     m_width  = W;
     m_height = H;
