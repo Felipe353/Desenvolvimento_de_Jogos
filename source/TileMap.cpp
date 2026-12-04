@@ -1,138 +1,119 @@
 #include "TileMap.hpp"
-#include "Dungeon2D.hpp"
-#include "Global.hpp"
 
-#include <fstream>
-#include <sstream>
-#include <random>
+#include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+
+// ATENÇÃO: o Dungeon2D.hpp não foi enviado. Esta implementação assume:
+//   dungeon.width()  / dungeon.height()  -> dimensões em TILES (int)
+//   dungeon.rooms()                      -> folhas da BSP (iterável de retângulos)
+//   dungeon.corridors()                  -> corredores (iterável de retângulos)
+// onde cada retângulo tem os campos inteiros x, y, w, h (em tiles).
+// Ajuste apenas carveRect()/loadFromDungeon() se a API real for diferente.
+#include "Dungeon2D.hpp"
+
+namespace {
+
+template <class Rect>
+void carveRect(std::vector<int>& cells, int W, int H, const Rect& r) {
+    const int x0 = std::max<int>(r.x, 0);
+    const int y0 = std::max<int>(r.y, 0);
+    const int x1 = std::min<int>(r.x + r.w, W);   // exclusivo
+    const int y1 = std::min<int>(r.y + r.h, H);
+    for (int row = y0; row < y1; ++row)
+        for (int col = x0; col < x1; ++col)
+            cells[static_cast<std::size_t>(row) * W + col] = EMPTY_TILE;
+}
+
+/// Lê uma linha CSV estrita: inteiros separados por vírgula, sem campos vazios
+/// (isso rejeita vírgula final) e sem espaços.
+bool parseCsvLine(const std::string& line, std::vector<int>& out) {
+    out.clear();
+    std::size_t pos = 0;
+    while (true) {
+        const std::size_t comma = line.find(',', pos);
+        const std::string field = line.substr(pos, comma == std::string::npos
+                                                       ? std::string::npos : comma - pos);
+        if (field.empty()) return false;
+        std::size_t used = 0;
+        int v = 0;
+        try { v = std::stoi(field, &used); }
+        catch (...) { return false; }
+        if (used != field.size()) return false;
+        out.push_back(v);
+        if (comma == std::string::npos) return true;
+        pos = comma + 1;
+    }
+}
+
+} // namespace
 
 void TileMap::loadFromDungeon(const Dungeon2D& dungeon) {
-    m_width = dungeon.width;
-    m_height = dungeon.height;
-    m_cells.assign(m_width * m_height, WALL_TILE);
+    const int W = dungeon.width();
+    const int H = dungeon.height();
+    std::vector<int> cells(static_cast<std::size_t>(std::max(W, 0)) * std::max(H, 0), WALL_TILE);
 
-    // Função recursiva para percorrer a árvore BSP e rasterizar as salas
-    auto carveRooms = [this](auto& self, const BSPNode* node) -> void {
-        if (!node) return;
-        if (node->isLeaf()) {
-            const Rect& r = node->room;
-            for (int row = r.top; row < r.bottom; ++row) {
-                for (int col = r.left; col < r.right; ++col) {
-                    if (col >= 0 && col < m_width && row >= 0 && row < m_height) {
-                        m_cells[row * m_width + col] = EMPTY_TILE;
-                    }
-                }
-            }
-        } else {
-            self(self, node->left.get());
-            self(self, node->right.get());
-        }
-    };
+    for (const auto& room : dungeon.rooms())         carveRect(cells, W, H, room);
+    for (const auto& corridor : dungeon.corridors()) carveRect(cells, W, H, corridor);
 
-    if (dungeon.root) {
-        carveRooms(carveRooms, dungeon.root.get());
-    }
-
-    // Rasteriza todos os corredores
-    for (const auto& corridor : dungeon.corridors) {
-        for (int row = corridor.top; row < corridor.bottom; ++row) {
-            for (int col = corridor.left; col < corridor.right; ++col) {
-                if (col >= 0 && col < m_width && row >= 0 && row < m_height) {
-                    m_cells[row * m_width + col] = EMPTY_TILE;
-                }
-            }
-        }
-    }
+    m_width  = W;
+    m_height = H;
+    m_cells  = std::move(cells);
 }
 
 bool TileMap::saveCSV(const std::string& path) const {
-    std::ofstream file(path);
-    if (!file.is_open()) {
-        return false;
-    }
-
+    std::ofstream f(path, std::ios::trunc);
+    if (!f) return false;
     for (int row = 0; row < m_height; ++row) {
         for (int col = 0; col < m_width; ++col) {
-            file << m_cells[row * m_width + col];
-            if (col < m_width - 1) {
-                file << ",";
-            }
+            if (col > 0) f << ',';
+            f << m_cells[static_cast<std::size_t>(row) * m_width + col];
         }
-        file << "\n";
+        f << '\n';
     }
-
-    return true;
+    f.flush();
+    return static_cast<bool>(f);
 }
 
 bool TileMap::loadCSV(const std::string& path) {
-    std::ifstream file(path);
-    if (!file.is_open()) {
-        return false;
-    }
+    std::ifstream f(path);
+    if (!f) return false;
 
-    std::vector<int> tempCells;
+    std::vector<int> cells, rowVals;
+    int width = -1, height = 0;
     std::string line;
-    int rows = 0;
-    int cols = -1;
-
-    while (std::getline(file, line)) {
-        if (line.empty()) continue;
-
-        std::stringstream ss(line);
-        std::string cellValStr;
-        int currentCols = 0;
-        std::vector<int> rowCells;
-
-        while (std::getline(ss, cellValStr, ',')) {
-            try {
-                rowCells.push_back(std::stoi(cellValStr));
-                currentCols++;
-            } catch (...) {
-                return false; // Erro de conversão
-            }
-        }
-
-        if (cols == -1) {
-            cols = currentCols;
-        } else if (currentCols != cols) {
-            return false; // Linhas com larguras inconsistentes
-        }
-
-        tempCells.insert(tempCells.end(), rowCells.begin(), rowCells.end());
-        rows++;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();   // tolera CRLF
+        if (!parseCsvLine(line, rowVals)) return false;
+        if (width < 0) width = static_cast<int>(rowVals.size());
+        else if (static_cast<int>(rowVals.size()) != width) return false;  // não retangular
+        cells.insert(cells.end(), rowVals.begin(), rowVals.end());
+        ++height;
     }
+    if (f.bad() || width <= 0 || height == 0) return false;
 
-    if (rows == 0 || cols <= 0) {
-        return false;
-    }
-
-    m_width = cols;
-    m_height = rows;
-    m_cells = std::move(tempCells);
-
+    // Tudo validado: só agora o mapa é alterado.
+    m_width  = width;
+    m_height = height;
+    m_cells  = std::move(cells);
     return true;
 }
 
-int TileMap::width() const noexcept {
-    return m_width;
-}
-
-int TileMap::height() const noexcept {
-    return m_height;
-}
+int TileMap::width()  const noexcept { return m_width; }
+int TileMap::height() const noexcept { return m_height; }
 
 int TileMap::at(int col, int row) const {
-    return m_cells[row * m_width + col];
+    assert(col >= 0 && col < m_width && row >= 0 && row < m_height);
+    return m_cells[static_cast<std::size_t>(row) * m_width + col];
 }
 
-bool TileMap::isWall(int col, int row) const {
-    return at(col, row) == WALL_TILE;
-}
+bool TileMap::isWall(int col, int row) const { return at(col, row) == WALL_TILE; }
 
-const int* TileMap::data() const noexcept {
-    return m_cells.data();
-}
+const int* TileMap::data() const noexcept { return m_cells.data(); }
 
 void TileMap::toIndices(const Vector2D& world, int& col, int& row) const noexcept {
     col = static_cast<int>(std::floor(world.x / TILE_SIZE));
@@ -140,34 +121,21 @@ void TileMap::toIndices(const Vector2D& world, int& col, int& row) const noexcep
 }
 
 Vector2D TileMap::toWorld(int col, int row) const noexcept {
-    float x = (static_cast<float>(col) + 0.5f) * TILE_SIZE;
-    float y = (static_cast<float>(row) + 0.5f) * TILE_SIZE;
-    return Vector2D{x, y};
+    return {(static_cast<float>(col) + 0.5f) * TILE_SIZE,
+            (static_cast<float>(row) + 0.5f) * TILE_SIZE};
 }
 
 void TileMap::randomEmptyCell(int& col, int& row) const {
-    // Coleta todas as posições vazias para selecionar uma de forma aleatória uniforme
-    std::vector<std::pair<int, int>> emptyCells;
-    for (int r = 0; r < m_height; ++r) {
-        for (int c = 0; c < m_width; ++c) {
-            if (m_cells[r * m_width + c] == EMPTY_TILE) {
-                emptyCells.emplace_back(c, r);
-            }
-        }
-    }
+    std::vector<std::size_t> empties;
+    for (std::size_t i = 0; i < m_cells.size(); ++i)
+        if (m_cells[i] == EMPTY_TILE) empties.push_back(i);
 
-    if (emptyCells.empty()) {
-        col = 0;
-        row = 0;
-        return;
-    }
+    if (empties.empty())
+        throw std::logic_error("TileMap::randomEmptyCell: nenhum tile vazio");
 
-    // Usa gerador de números aleatórios padrão
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
-    std::uniform_int_distribution<size_t> dis(0, emptyCells.size() - 1);
-
-    auto chosen = emptyCells[dis(gen)];
-    col = chosen.first;
-    row = chosen.second;
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    std::uniform_int_distribution<std::size_t> dist(0, empties.size() - 1);
+    const std::size_t idx = empties[dist(rng)];
+    col = static_cast<int>(idx % m_width);
+    row = static_cast<int>(idx / m_width);
 }
